@@ -198,11 +198,14 @@ static bool export_pdf(const char* path, int w, int h,
     return true;
 }
 
-// 把相对文件路径解析成绝对路径, 供状态栏显示
-static std::string absolute_of(const char* rel) {
+// 返回 <项目根>/saved/<name>, 并保证 saved/ 目录存在.
+// PROJECT_ROOT_DIR 由 CMake 通过 target_compile_definitions 注入,
+// 值等于 CMAKE_SOURCE_DIR (即含顶层 CMakeLists.txt 的目录).
+static std::string save_path(const char* name) {
+    std::filesystem::path dir = std::filesystem::path(PROJECT_ROOT_DIR) / "saved";
     std::error_code ec;
-    auto p = std::filesystem::absolute(rel, ec);
-    return ec ? std::string(rel) : p.string();
+    std::filesystem::create_directories(dir, ec);
+    return (dir / name).string();
 }
 
 // ---------------------------------------------------------------------------
@@ -321,22 +324,22 @@ int main(int, char**) {
         if (ImGui::BeginMainMenuBar()) {
             if (ImGui::BeginMenu("File")) {
                 if (ImGui::MenuItem("Export PNG")) {
-                    const char* path = "out.png";
+                    auto path = save_path("out.png");
                     ui.status = (buf.surface &&
-                                 export_png(path, buf.surface.get()))
-                                ? ("Saved: " + absolute_of(path))
+                                 export_png(path.c_str(), buf.surface.get()))
+                                ? ("Saved: " + path)
                                 : "PNG export failed";
                 }
                 if (ImGui::MenuItem("Export SVG")) {
-                    const char* path = "out.svg";
-                    ui.status = export_svg(path, buf.w, buf.h, ui.shapes)
-                                ? ("Saved: " + absolute_of(path))
+                    auto path = save_path("out.svg");
+                    ui.status = export_svg(path.c_str(), buf.w, buf.h, ui.shapes)
+                                ? ("Saved: " + path)
                                 : "SVG export failed";
                 }
                 if (ImGui::MenuItem("Export PDF")) {
-                    const char* path = "out.pdf";
-                    ui.status = export_pdf(path, buf.w, buf.h, ui.shapes)
-                                ? ("Saved: " + absolute_of(path))
+                    auto path = save_path("out.pdf");
+                    ui.status = export_pdf(path.c_str(), buf.w, buf.h, ui.shapes)
+                                ? ("Saved: " + path)
                                 : "PDF export failed";
                 }
                 ImGui::Separator();

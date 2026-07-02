@@ -18,10 +18,15 @@ add_executable(${PROJECT_NAME} ${SOURCES})
 
 # 4. 链接库
 # 注意：ImGui 和 Skia 在 vcpkg 中暴露的 target 名称
-target_link_libraries(${PROJECT_NAME} PRIVATE 
+target_link_libraries(${PROJECT_NAME} PRIVATE
     glfw
     imgui::imgui
     skia::skia
+)
+
+# 把项目根目录作为字符串常量注入，供 C++ 侧解析导出目录
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    PROJECT_ROOT_DIR="${CMAKE_SOURCE_DIR}"
 )
 
 # 5. 如果是在 Windows 系统下，取消控制台黑框 (可选，仅用于发布)
