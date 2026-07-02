@@ -1,0 +1,24 @@
+{
+  "name": "skia-imgui-studio",
+  "version": "1.0.0",
+  "dependencies": [
+    "glfw3",
+    {
+      "name": "imgui",
+      "features": [
+        "glfw-binding",
+        "opengl3-binding"
+      ]
+    },
+    {
+      "name": "skia",
+      "features": [
+        "gl",
+        "pdf",
+        "png",
+        "freetype",
+        "harfbuzz"
+      ]
+    }
+  ]
+}
