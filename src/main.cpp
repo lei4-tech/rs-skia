@@ -33,6 +33,7 @@
 #include "include/docs/SkPDFDocument.h"
 #include "include/docs/SkPDFJpegHelpers.h"
 #include "include/encode/SkPngEncoder.h"
+#include "include/pathops/SkPathOps.h"
 #include "include/svg/SkSVGCanvas.h"
 
 #include <algorithm>
@@ -52,16 +53,44 @@ enum class Tool {
     Rect,
     Ellipse,
     Polygon,
+    ComplexPoly, // 外轮廓 + 任意多个 hole 轮廓
     FreeDraw,
 };
 
+// ComplexPoly 支持的填充模型:
+//   EvenOdd        - 奇偶穿越, SVG/PDF 默认
+//   NonZero        - 非零环绕, 依赖顶点方向
+//   InverseEvenOdd - 填 EvenOdd 的补集 (画布上 EvenOdd 不填的区域反而被填)
+//   InverseNonZero - 填 NonZero 的补集
+//   BoolDiff       - SkPathOps 布尔差集: outer - hole1 - hole2 - ..., hole
+//                    溢出外部的部分会被裁掉 (CAD/白板期望的行为)
+enum class FillMode {
+    EvenOdd,
+    NonZero,
+    InverseEvenOdd,
+    InverseNonZero,
+    BoolDiff,
+};
+
+static SkPathFillType to_skia_fill_type(FillMode m) {
+    switch (m) {
+    case FillMode::NonZero:        return SkPathFillType::kWinding;
+    case FillMode::InverseEvenOdd: return SkPathFillType::kInverseEvenOdd;
+    case FillMode::InverseNonZero: return SkPathFillType::kInverseWinding;
+    case FillMode::EvenOdd:
+    default:                       return SkPathFillType::kEvenOdd;
+    }
+}
+
 struct Shape {
-    Tool                 type;
-    std::vector<SkPoint> pts;
-    SkColor4f            stroke_color;
-    SkColor4f            fill_color;
-    float                stroke_width = 3.0f;
-    bool                 filled       = false;
+    Tool                              type;
+    std::vector<SkPoint>              pts;      // 简单几何 & Polygon/FreeDraw 使用
+    std::vector<std::vector<SkPoint>> contours; // ComplexPoly 使用: [0]=outer, [1..]=holes
+    FillMode                          fill_mode = FillMode::EvenOdd;
+    SkColor4f                         stroke_color;
+    SkColor4f                         fill_color;
+    float                             stroke_width = 3.0f;
+    bool                              filled       = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -69,8 +98,6 @@ struct Shape {
 // ---------------------------------------------------------------------------
 
 static void draw_shape(SkCanvas* canvas, const Shape& s) {
-    if (s.pts.empty()) return;
-
     SkPaint stroke;
     stroke.setAntiAlias(true);
     stroke.setStyle(SkPaint::kStroke_Style);
@@ -122,6 +149,66 @@ static void draw_shape(SkCanvas* canvas, const Shape& s) {
             canvas->drawPath(p, stroke);
         }
         break;
+    case Tool::ComplexPoly: {
+        if (s.contours.empty()) break;
+
+        // 把一条 contour 顶点列表构造成闭合 SkPath 的小工具
+        auto build_closed = [](const std::vector<SkPoint>& c) -> SkPath {
+            SkPathBuilder pb;
+            pb.moveTo(c[0]);
+            for (size_t i = 1; i < c.size(); ++i) pb.lineTo(c[i]);
+            pb.close();
+            return pb.detach();
+        };
+
+        if (s.fill_mode == FillMode::BoolDiff) {
+            // outer - hole1 - hole2 - ... 链式差集
+            // outer 还没画到三点前, 无法定义合法多边形, 退化成把所有 contour
+            // 作为开放折线描出来 (供绘制期视觉反馈)
+            const auto& outer = s.contours[0];
+            if (outer.size() < 3) {
+                SkPathBuilder pb;
+                for (const auto& c : s.contours) {
+                    if (c.size() < 2) continue;
+                    pb.moveTo(c[0]);
+                    for (size_t i = 1; i < c.size(); ++i) pb.lineTo(c[i]);
+                }
+                canvas->drawPath(pb.detach(), stroke);
+                break;
+            }
+
+            SkPath acc = build_closed(outer);
+            for (size_t hi = 1; hi < s.contours.size(); ++hi) {
+                if (s.contours[hi].size() < 3) continue;
+                SkPath hole = build_closed(s.contours[hi]);
+                SkPath next;
+                if (Op(acc, hole, kDifference_SkPathOp, &next)) {
+                    acc = std::move(next);
+                }
+            }
+            if (s.filled) canvas->drawPath(acc, fill);
+            canvas->drawPath(acc, stroke);
+        } else {
+            // EvenOdd / NonZero / Inverse*: 所有 contour 作为同一条 SkPath
+            // 的多个子路径, 让 fill rule 决定重叠区域的填充结果
+            SkPathBuilder pb;
+            pb.setFillType(to_skia_fill_type(s.fill_mode));
+            bool any = false;
+            for (const auto& contour : s.contours) {
+                if (contour.size() < 2) continue;
+                pb.moveTo(contour[0]);
+                for (size_t i = 1; i < contour.size(); ++i) pb.lineTo(contour[i]);
+                if (contour.size() >= 3) pb.close();
+                any = true;
+            }
+            if (any) {
+                SkPath p = pb.detach();
+                if (s.filled) canvas->drawPath(p, fill);
+                canvas->drawPath(p, stroke);
+            }
+        }
+        break;
+    }
     case Tool::FreeDraw:
         if (s.pts.size() >= 2) {
             SkPathBuilder pb;
@@ -260,6 +347,7 @@ struct UiState {
     float              stroke_width = 3.0f;
     bool               filled       = false;
     bool               show_grid    = true;
+    FillMode           fill_mode    = FillMode::EvenOdd;
 
     std::vector<Shape> shapes;
     Shape              inprog;
@@ -275,6 +363,7 @@ static Shape new_inprog(const UiState& st) {
     s.fill_color   = st.fill_color;
     s.stroke_width = st.stroke_width;
     s.filled       = st.filled;
+    s.fill_mode    = st.fill_mode;
     return s;
 }
 
@@ -306,6 +395,33 @@ int main(int, char**) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    // 加载中文字体: ImGui 默认字体 (ProggyClean) 只有 ASCII, 中文字符全部
+    // 会渲染成 '?'. 依次尝试若干 macOS 系统里常见的 CJK 字体路径, 用第一个
+    // 找到的; 都没有再退回默认字体.
+    {
+        const char* candidates[] = {
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+        };
+        bool loaded = false;
+        for (const char* path : candidates) {
+            if (!std::filesystem::exists(path)) continue;
+            // GetGlyphRangesChineseSimplifiedCommon 包含 ASCII + 常用简体 (~2500 字)
+            // + 日文假名, 覆盖了 demo 里所有中文文案且体积可控.
+            if (io.Fonts->AddFontFromFileTTF(
+                    path, 16.0f, nullptr,
+                    io.Fonts->GetGlyphRangesChineseSimplifiedCommon())) {
+                loaded = true;
+                break;
+            }
+        }
+        if (!loaded) io.Fonts->AddFontDefault();
+    }
+
     ImGui::StyleColorsDark();
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 150");
@@ -398,12 +514,13 @@ int main(int, char**) {
             }
             if (selected) ImGui::PopStyleColor();
         };
-        tool_button("Select",    Tool::Select);
-        tool_button("Line",      Tool::Line);
-        tool_button("Rectangle", Tool::Rect);
-        tool_button("Ellipse",   Tool::Ellipse);
-        tool_button("Polygon",   Tool::Polygon);
-        tool_button("Freehand",  Tool::FreeDraw);
+        tool_button("Select",       Tool::Select);
+        tool_button("Line",         Tool::Line);
+        tool_button("Rectangle",    Tool::Rect);
+        tool_button("Ellipse",      Tool::Ellipse);
+        tool_button("Polygon",      Tool::Polygon);
+        tool_button("Complex Poly", Tool::ComplexPoly);
+        tool_button("Freehand",     Tool::FreeDraw);
 
         ImGui::Dummy(ImVec2(0, 8));
         ImGui::TextUnformatted("Style");
@@ -418,6 +535,37 @@ int main(int, char**) {
         ImGui::Checkbox("Filled",    &ui.filled);
         ImGui::Checkbox("Show grid", &ui.show_grid);
 
+        // Fill rule 只影响 ComplexPoly, 但一直显示便于直观对照
+        {
+            const char* items[] = {
+                "EvenOdd (奇偶)",
+                "NonZero (Winding)",
+                "InverseEvenOdd (奇偶反填)",
+                "InverseNonZero (非零反填)",
+                "Boolean diff (outer - holes)",
+            };
+            static const FillMode idx_to_mode[] = {
+                FillMode::EvenOdd,
+                FillMode::NonZero,
+                FillMode::InverseEvenOdd,
+                FillMode::InverseNonZero,
+                FillMode::BoolDiff,
+            };
+            int idx = 0;
+            for (int i = 0; i < IM_ARRAYSIZE(idx_to_mode); ++i)
+                if (idx_to_mode[i] == ui.fill_mode) { idx = i; break; }
+            if (ImGui::Combo("Fill mode", &idx, items, IM_ARRAYSIZE(items))) {
+                ui.fill_mode = idx_to_mode[idx];
+                // 让已有 ComplexPoly 也同步刷新 (方便对比切换效果)
+                for (auto& sh : ui.shapes) {
+                    if (sh.type == Tool::ComplexPoly) sh.fill_mode = ui.fill_mode;
+                }
+                if (ui.inprog_active && ui.inprog.type == Tool::ComplexPoly) {
+                    ui.inprog.fill_mode = ui.fill_mode;
+                }
+            }
+        }
+
         ImGui::Dummy(ImVec2(0, 8));
         ImGui::Separator();
         ImGui::Text("Shapes: %zu", ui.shapes.size());
@@ -426,6 +574,22 @@ int main(int, char**) {
                 ImGui::TextDisabled("R-click / Enter: finish\nEsc: cancel");
             else
                 ImGui::TextDisabled("Left-click to add vertices");
+        } else if (ui.tool == Tool::ComplexPoly) {
+            if (ui.inprog_active) {
+                int done = (int)ui.inprog.contours.size() - 1;
+                int cur  = ui.inprog.contours.empty()
+                           ? 0 : (int)ui.inprog.contours.back().size();
+                ImGui::TextDisabled(
+                    "L-click: add vertex\n"
+                    "R-click: close & start hole\n"
+                    "Enter:   commit shape\n"
+                    "Esc:     cancel\n"
+                    "Done contours: %d\n"
+                    "Current pts:   %d",
+                    done, cur);
+            } else {
+                ImGui::TextDisabled("Left-click to start outer contour");
+            }
         } else if (ui.tool == Tool::FreeDraw) {
             ImGui::TextDisabled("Hold left button to draw");
         } else if (ui.tool != Tool::Select) {
@@ -495,6 +659,27 @@ int main(int, char**) {
                 }
                 break;
 
+            case Tool::ComplexPoly:
+                if (click_l) {
+                    if (!ui.inprog_active) {
+                        ui.inprog = new_inprog(ui);
+                        ui.inprog.contours = {{local}};
+                        ui.inprog_active = true;
+                    } else {
+                        // 若上一步刚右键关闭 contour, 会留下一个空 contour
+                        // 作为新 hole 的起点; 否则往当前 contour 追加顶点.
+                        ui.inprog.contours.back().push_back(local);
+                    }
+                }
+                if (click_r && ui.inprog_active) {
+                    // 关闭当前 contour, 开一个新的空 contour 作为下个 hole
+                    if (!ui.inprog.contours.empty() &&
+                        ui.inprog.contours.back().size() >= 3) {
+                        ui.inprog.contours.emplace_back();
+                    }
+                }
+                break;
+
             case Tool::FreeDraw:
                 if (click_l) {
                     ui.inprog = new_inprog(ui);
@@ -520,6 +705,17 @@ int main(int, char**) {
             if (ui.inprog.pts.size() >= 2) ui.shapes.push_back(ui.inprog);
             ui.inprog_active = false;
         }
+        if (ui.inprog_active && ui.tool == Tool::ComplexPoly &&
+            ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
+            // 剔除最后一个可能是空的 contour (刚按过右键的情形)
+            while (!ui.inprog.contours.empty() &&
+                   ui.inprog.contours.back().size() < 3) {
+                ui.inprog.contours.pop_back();
+            }
+            if (!ui.inprog.contours.empty())
+                ui.shapes.push_back(ui.inprog);
+            ui.inprog_active = false;
+        }
         if (ui.inprog_active && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             ui.inprog_active = false;
         }
@@ -531,6 +727,10 @@ int main(int, char**) {
             preview_storage = ui.inprog;
             if (ui.tool == Tool::Polygon && hovered)
                 preview_storage.pts.push_back(local);
+            if (ui.tool == Tool::ComplexPoly && hovered &&
+                !preview_storage.contours.empty()) {
+                preview_storage.contours.back().push_back(local);
+            }
             preview_ptr = &preview_storage;
         }
 
@@ -552,6 +752,19 @@ int main(int, char**) {
             for (const auto& p : ui.inprog.pts) {
                 dl->AddCircleFilled(ImVec2(origin.x + p.fX, origin.y + p.fY),
                                     4.0f, col);
+            }
+        }
+        if (ui.inprog_active && ui.tool == Tool::ComplexPoly) {
+            // 外轮廓用蓝, hole 用橙, 便于区分正在绘制的是哪个 contour
+            for (size_t ci = 0; ci < ui.inprog.contours.size(); ++ci) {
+                const ImU32 col = (ci == 0)
+                    ? IM_COL32(30, 90, 200, 255)
+                    : IM_COL32(220, 120, 30, 255);
+                for (const auto& p : ui.inprog.contours[ci]) {
+                    dl->AddCircleFilled(ImVec2(origin.x + p.fX,
+                                               origin.y + p.fY),
+                                        4.0f, col);
+                }
             }
         }
 
